@@ -1,77 +1,83 @@
+"""Получение данных из внешних API: Nominatim и OpenSky Network."""
+
 import requests
-from typing import Any
 
-from src.abstract_api import AbstractAPI
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+OPENSKY_URL = "https://opensky-network.org/api/states/all"
+USER_AGENT = "aircraft-tracker-course-project"
+
+# По критерию в таблице должно быть не меньше 10 стран — берём 12 с запасом.
+COUNTRIES = [
+    "Russia", "Germany", "France", "Spain", "Italy",
+    "Poland", "Turkey", "Sweden", "Greece", "Portugal",
+    "Norway", "Finland",
+]
 
 
-class AeroplanesAPI(AbstractAPI):
-    """Класс для работы с API nominatim и opensky-network."""
+def get_country_bbox(country: str) -> dict | None:
+    """Возвращает bounding box воздушного пространства страны.
 
-    NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
-    OPENSKY_URL = "https://opensky-network.org/api/states/within"
+    Args:
+        country: название страны на английском.
 
-    def get_request(self, url: str, params: dict | None = None) -> Any:
-        """Выполняет GET-запрос к указанному URL."""
-        try:
-            response = requests.get(url, params=params, timeout=30)
-            response.raise_for_status()
-            if "application/json" in response.headers.get("Content-Type", ""):
-                return response.json()
-            return response.text
-        except requests.exceptions.RequestException as e:
-            print(f"Ошибка при выполнении запроса: {e}")
-            return None
+    Returns:
+        Словарь с границами {'min_lat', 'max_lat', 'min_lon', 'max_lon'}
+        или None, если страна не найдена.
+    """
+    response = requests.get(
+        NOMINATIM_URL,
+        params={"q": country, "format": "json", "limit": 1},
+        headers={"User-Agent": USER_AGENT},
+        timeout=10,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not data:
+        return None
 
-    def get_country_coordinates(self, country: str) -> list[str] | None:
-        """Получает координаты boundingbox страны через nominatim."""
-        params = {
-            "country": country,
-            "format": "json",
-            "limit": 1,
-        }
-        data = self.get_request(self.NOMINATIM_URL, params)
-        if not data or not isinstance(data, list) or len(data) == 0:
-            print(f"Не удалось найти координаты для страны: {country}")
-            return None
-        return data[0].get("boundingbox")
+    # Nominatim возвращает bbox в порядке:
+    # [мин. широта, макс. широта, мин. долгота, макс. долгота]
+    bbox = data[0]["boundingbox"]
+    return {
+        "min_lat": float(bbox[0]),
+        "max_lat": float(bbox[1]),
+        "min_lon": float(bbox[2]),
+        "max_lon": float(bbox[3]),
+    }
 
-    def get_aeroplanes(self, country: str) -> list[dict]:
-        """Получает список самолётов в воздушном пространстве страны."""
-        bbox = self.get_country_coordinates(country)
-        if not bbox or len(bbox) < 4:
-            return []
 
-        # bbox возвращает [south, north, west, east] в виде строк
-        south, north, west, east = bbox
+def get_aeroplanes_in_bbox(bbox: dict) -> list[dict]:
+    """Получает список самолётов в воздушном пространстве региона.
 
-        params = {
-            "lamin": south,
-            "lomin": west,
-            "lamax": north,
-            "lomax": east,
-        }
+    Args:
+        bbox: границы региона {'min_lat', 'max_lat', 'min_lon', 'max_lon'}.
 
-        data = self.get_request(self.OPENSKY_URL, params)
-        if not data or not isinstance(data, dict):
-            return []
+    Returns:
+        Список словарей с данными о самолётах. Пустой список, если API
+        не вернул данные (лимит запросов) или в регионе никого нет.
+    """
+    response = requests.get(
+        OPENSKY_URL,
+        params={
+            "lamin": bbox["min_lat"],
+            "lamax": bbox["max_lat"],
+            "lomin": bbox["min_lon"],
+            "lomax": bbox["max_lon"],
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+    states = response.json().get("states") or []
 
-        states = data.get("states", [])
-        if not states:
-            return []
-
-        aeroplanes = []
-        for state in states:
-            if not state or len(state) < 10:
-                continue
-            aeroplane = {
-                "callsign": state[1] if state[1] else "Unknown",
-                "origin_country": state[2] if state[2] else "Unknown",
-                "velocity": round(state[9], 2) if state[9] else 0.0,
-                "altitude": round(state[7], 2) if state[7] else 0.0,
-                "icao24": state[0] if state[0] else "Unknown",
-                "longitude": round(state[5], 2) if state[5] else 0.0,
-                "latitude": round(state[6], 2) if state[6] else 0.0,
-            }
-            aeroplanes.append(aeroplane)
-
-        return aeroplanes
+    aeroplanes = []
+    for state in states:
+        aeroplanes.append({
+            "icao24": state[0],
+            "callsign": (state[1] or "").strip() or None,
+            "origin_country": state[2],
+            "longitude": state[5],
+            "latitude": state[6],
+            "velocity": state[9],
+            "on_ground": state[8],
+        })
+    return aeroplanes
